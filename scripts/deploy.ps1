@@ -3,18 +3,28 @@
     deploy.ps1 — validate Docker and APP_CONFIG_ENDPOINT, load App Config (label=gpt-rag), then build & push
 
 .DESCRIPTION
+    Enhanced deployment script with Azure Key Vault support:
     - Validates Docker Desktop availability immediately when the script starts.
     - Checks for APP_CONFIG_ENDPOINT in environment; if missing, tries to fetch from `azd env get-values`.
+    - Optionally retrieves secrets from Azure Key Vault (if AZURE_KEY_VAULT_URL is set).
     - Parses App Configuration name from endpoint.
     - Checks Azure CLI login.
-    - Fetches required keys (CONTAINER_REGISTRY_NAME, CONTAINER_REGISTRY_LOGIN_SERVER, AZURE_RESOURCE_GROUP, DATA_INGEST_APP_NAME) from Azure App Configuration with label "gpt-rag".
-      If a key is not found with original casing, tries uppercase.
+    - Fetches required keys with hierarchical priority: Environment Variables > Key Vault > App Configuration
     - Logs into ACR, builds Docker image (tag from git short HEAD unless $env:tag is set). If local Docker is unavailable, uses `az acr build`.
     - Pushes image and updates the Container App.
+
+.PARAMETER UseKeyVault
+    Enable Azure Key Vault integration for secure secret retrieval.
+
 .NOTES
     - Requires Azure CLI installed and logged in.
     - Running in PowerShell 5.1+ or PowerShell Core.
+    - Key Vault access requires appropriate RBAC permissions.
 #>
+
+param(
+    [switch]$UseKeyVault
+)
 
 #region Helper: color output functions
 function Write-Green($msg) {
@@ -29,6 +39,43 @@ function Write-Yellow($msg) {
 function Write-ErrorColored($msg) {
     Write-Host $msg -ForegroundColor Red
 }
+
+#region Azure Key Vault helper functions
+function Get-KeyVaultSecret {
+    param(
+        [Parameter(Mandatory=$true)][string]$KeyVaultUrl,
+        [Parameter(Mandatory=$true)][string]$SecretName
+    )
+    
+    if (-not $UseKeyVault -or [string]::IsNullOrWhiteSpace($KeyVaultUrl)) {
+        return $null
+    }
+    
+    try {
+        # Try multiple naming patterns for secrets
+        $secretVariations = @(
+            $SecretName,                                  # CONTAINER_REGISTRY_NAME
+            $SecretName.ToLower(),                       # container_registry_name  
+            $SecretName.Replace('_', '-'),               # CONTAINER-REGISTRY-NAME
+            $SecretName.ToLower().Replace('_', '-')      # container-registry-name
+        )
+        
+        foreach ($secretKey in $secretVariations) {
+            $output = & az keyvault secret show --vault-name ($KeyVaultUrl -replace 'https://|\.vault\.azure\.net/?', '') --name $secretKey --query "value" --output tsv 2>$null
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($output)) {
+                Write-Blue ("🔑 Retrieved secret '{0}' from Key Vault (key: {1})" -f $SecretName, $secretKey)
+                return $output.Trim()
+            }
+        }
+        
+        Write-Yellow ("⚠️  Secret '{0}' not found in Key Vault" -f $SecretName)
+        return $null
+    } catch {
+        Write-Yellow ("⚠️  Error accessing Key Vault for '{0}': {1}" -f $SecretName, $_.Exception.Message)
+        return $null
+    }
+}
+#endregion
 #endregion
 
 Write-Host ""  # blank line
@@ -79,7 +126,7 @@ if ($env:DEBUG -eq 'true') {
 #endregion
 
 
-#region APP_CONFIG_ENDPOINT check
+#region APP_CONFIG_ENDPOINT check (now optional)
 if ($null -ne $env:APP_CONFIG_ENDPOINT -and $env:APP_CONFIG_ENDPOINT.Trim() -ne '') {
     Write-Green "✅ Using APP_CONFIG_ENDPOINT from environment: $($env:APP_CONFIG_ENDPOINT)"
     $APP_CONFIG_ENDPOINT = $env:APP_CONFIG_ENDPOINT.Trim()
@@ -99,24 +146,35 @@ if ($null -ne $env:APP_CONFIG_ENDPOINT -and $env:APP_CONFIG_ENDPOINT.Trim() -ne 
         }
     }
 }
+
+# APP_CONFIG_ENDPOINT is now optional - the application can work with environment variables only
 if (-not $APP_CONFIG_ENDPOINT) {
-    Write-Yellow "⚠️  Missing APP_CONFIG_ENDPOINT."
-    Write-Host "  • Set it with: azd env set APP_CONFIG_ENDPOINT <your-endpoint>"
-    Write-Host "  • Or in PowerShell: `$env:APP_CONFIG_ENDPOINT = '<your-endpoint>'` before running."
-    exit 1
+    Write-Yellow "⚠️  APP_CONFIG_ENDPOINT not found."
+    Write-Host "  • 💡 The application will use environment variables only (recommended for local development)"
+    Write-Host "  • To use App Configuration, set: azd env set APP_CONFIG_ENDPOINT <your-endpoint>"
+    Write-Host "  • Or in PowerShell: `$env:APP_CONFIG_ENDPOINT = '<your-endpoint>'"
+    Write-Host ""
+    $USE_ENV_ONLY = $true
+} else {
+    Write-Green "✅ APP_CONFIG_ENDPOINT: $APP_CONFIG_ENDPOINT"
+    Write-Host ""
+    $USE_ENV_ONLY = $false
 }
-Write-Green "✅ APP_CONFIG_ENDPOINT: $APP_CONFIG_ENDPOINT"
-Write-Host ""
 #endregion
 
-#region Parse configName from endpoint
-$configName = $APP_CONFIG_ENDPOINT -replace '^https?://', ''
-$configName = $configName -replace '\.azconfig\.io/?$', ''
-if (-not $configName) {
-    Write-Yellow ("⚠️ Could not parse config name from endpoint '{0}'." -f $APP_CONFIG_ENDPOINT)
-    exit 1
+#region Parse configName from endpoint (if App Config is used)
+if ($APP_CONFIG_ENDPOINT) {
+    $configName = $APP_CONFIG_ENDPOINT -replace '^https?://', ''
+    $configName = $configName -replace '\.azconfig\.io/?$', ''
+    if (-not $configName) {
+        Write-Yellow ("⚠️ Could not parse config name from endpoint '{0}'." -f $APP_CONFIG_ENDPOINT)
+        exit 1
+    }
+    Write-Green "✅ App Configuration name: $configName"
+} else {
+    Write-Blue "💡 Skipping App Configuration - using environment variables only"
+    $configName = $null
 }
-Write-Green "✅ App Configuration name: $configName"
 Write-Host ""
 #endregion
 
@@ -133,63 +191,129 @@ Write-Green "✅ Azure CLI is logged in."
 Write-Host ""
 #endregion
 
-#region Fetch App Configuration values
-$label = "gpt-rag"
-Write-Green "⚙️ Loading App Configuration settings (label=$label)…"
-Write-Host ""
+#region Fetch deployment configuration values
+if ($configName) {
+    $label = "gpt-rag"
+    Write-Green "⚙️ Loading App Configuration settings (label=$label)…"
+    Write-Host ""
 
-function Get-ConfigValue {
-    param(
-        [Parameter(Mandatory=$true)][string]$Key
-    )
-    Write-Blue ("🛠️  Retrieving '{0}' (label={1}) from App Configuration…" -f $Key, $label)
-    try {
-        $val = az appconfig kv show `
-            --name $configName `
-            --key $Key `
-            --label $label `
-            --auth-mode login `
-            --endpoint "https://appcs-$($env:RESOURCE_TOKEN).azconfig.io" `
-            --query value -o tsv 2>&1
-        $exitCode = $LASTEXITCODE
-    } catch {
-        $val = $_.Exception.Message
-        $exitCode = 1
+    function Get-ConfigValue {
+        param(
+            [Parameter(Mandatory=$true)][string]$Key
+        )
+        Write-Blue ("🛠️  Retrieving '{0}' (label={1}) from App Configuration…" -f $Key, $label)
+        try {
+            $val = az appconfig kv show `
+                --name $configName `
+                --key $Key `
+                --label $label `
+                --auth-mode login `
+                --endpoint "https://appcs-$($env:RESOURCE_TOKEN).azconfig.io" `
+                --query value -o tsv 2>&1
+            $exitCode = $LASTEXITCODE
+        } catch {
+            $val = $_.Exception.Message
+            $exitCode = 1
+        }
+        if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($val)) {
+            Write-Yellow ("⚠️  Key '{0}' not found in App Config. CLI output: {1}" -f $Key, $val)
+            return $null
+        }
+        return $val.Trim()
     }
-    if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($val)) {
-        Write-Yellow ("⚠️  Key '{0}' not found or empty. CLI output: {1}" -f $Key, $val)
-        return $null
+
+    function Get-ConfigOrEnvValue {
+        param(
+            [Parameter(Mandatory=$true)][string]$Key
+        )
+        # PRIORITY 1: Check environment variables first (highest priority)
+        $val = [Environment]::GetEnvironmentVariable($Key)
+        if ($val) {
+            Write-Blue ("📍 Using environment variable for '{0}'" -f $Key)
+            return $val
+        }
+        
+        # PRIORITY 2: Check Key Vault (if enabled)
+        if ($UseKeyVault -and $env:AZURE_KEY_VAULT_URL) {
+            $val = Get-KeyVaultSecret -KeyVaultUrl $env:AZURE_KEY_VAULT_URL -SecretName $Key
+            if ($val) {
+                return $val
+            }
+        }
+        
+        # PRIORITY 3: Try App Configuration (if available)
+        $val = Get-ConfigValue -Key $Key
+        return $val
     }
-    return $val.Trim()
+} else {
+    Write-Green "⚙️ Loading configuration from environment variables + Key Vault…"
+    Write-Host ""
+
+    function Get-ConfigOrEnvValue {
+        param(
+            [Parameter(Mandatory=$true)][string]$Key
+        )
+        # PRIORITY 1: Check environment variables first
+        $val = [Environment]::GetEnvironmentVariable($Key)
+        if ($val) {
+            Write-Blue ("📍 Found environment variable '{0}'" -f $Key)
+            return $val
+        }
+        
+        # PRIORITY 2: Check Key Vault (if enabled)
+        if ($UseKeyVault -and $env:AZURE_KEY_VAULT_URL) {
+            $val = Get-KeyVaultSecret -KeyVaultUrl $env:AZURE_KEY_VAULT_URL -SecretName $Key
+            if ($val) {
+                return $val
+            }
+        }
+        
+        if (-not $val) {
+            Write-Yellow ("⚠️  Configuration '{0}' not found in environment variables or Key Vault" -f $Key)
+        }
+        return $val
+    }
 }
 
-# Define required keys
-$keyNames = @('CONTAINER_REGISTRY_NAME', 'CONTAINER_REGISTRY_LOGIN_SERVER', 'SUBSCRIPTION_ID', 'AZURE_RESOURCE_GROUP', 'RESOURCE_TOKEN', 'DATA_INGEST_APP_NAME')
+# Define required keys for deployment
+$keyNames = @('CONTAINER_REGISTRY_NAME', 'CONTAINER_REGISTRY_LOGIN_SERVER', 'AZURE_SUBSCRIPTION_ID', 'AZURE_RESOURCE_GROUP', 'RESOURCE_TOKEN', 'DATA_INGEST_APP_NAME')
 $values = @{}
 $missing = @()
 
 foreach ($k in $keyNames) {
-    $v = Get-ConfigValue -Key $k
-    if ($null -eq $v) {
-        # try uppercase fallback
-        $upperKey = $k.ToUpper()
-        if ($upperKey -ne $k) {
-            Write-Blue ("🔍 Trying uppercase key '{0}'…" -f $upperKey)
-            $v = Get-ConfigValue -Key $upperKey
+    $v = Get-ConfigOrEnvValue -Key $k
+    if ($null -eq $v -or $v.Trim() -eq '') {
+        # try alternative key names
+        $altKey = $k -replace '^AZURE_', ''  # Try without AZURE_ prefix
+        if ($altKey -ne $k) {
+            Write-Blue ("🔍 Trying alternative key '{0}'…" -f $altKey)
+            $v = Get-ConfigOrEnvValue -Key $altKey
+        }
+        
+        # Special case mappings
+        if ($null -eq $v -and $k -eq 'AZURE_SUBSCRIPTION_ID') {
+            $v = Get-ConfigOrEnvValue -Key 'SUBSCRIPTION_ID'
         }
     }
-    if ($null -eq $v) {
+    
+    if ($null -eq $v -or $v.Trim() -eq '') {
         $missing += $k
     } else {
-        $values[$k] = $v
+        $values[$k] = $v.Trim()
     }
 }
+
 if ($missing.Count -gt 0) {
-    Write-Yellow ("⚠️  Missing or invalid App Config keys: {0}" -f ($missing -join ', '))
+    Write-Yellow ("⚠️  Missing or invalid configuration values: {0}" -f ($missing -join ', '))
+    Write-Host "💡 Please set these as environment variables or in your App Configuration:"
+    foreach ($key in $missing) {
+        Write-Host "    $key=your-value-here"
+    }
     exit 1
 }
+}
 
-Write-Green "✅ All App Configuration values retrieved:"
+Write-Green "✅ All configuration values retrieved:"
 Write-Host ("   CONTAINER_REGISTRY_NAME = {0}" -f $values.CONTAINER_REGISTRY_NAME)
 Write-Host ("   CONTAINER_REGISTRY_LOGIN_SERVER = {0}" -f $values.CONTAINER_REGISTRY_LOGIN_SERVER)
 Write-Host ("   AZURE_RESOURCE_GROUP = {0}" -f $values.AZURE_RESOURCE_GROUP)

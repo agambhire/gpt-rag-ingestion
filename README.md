@@ -19,6 +19,91 @@ Part of the [GPT-RAG](https://github.com/Azure/gpt-rag) solution.
 
 The **GPT-RAG Data Ingestion** service automates the processing of diverse document types—such as PDFs, images, spreadsheets, transcripts, and SharePoint files—preparing them for indexing in Azure AI Search. It uses intelligent chunking strategies tailored to each format, generates text and image embeddings, and enables rich, multimodal retrieval experies for agent-based RAG applications.
 
+## 🚀 Quick Start
+
+### Prerequisites
+
+- Python 3.8+
+- Azure subscription with the following services:
+  - Azure OpenAI or AI Foundry
+  - Azure AI Search
+  - Azure Storage Account
+- Azure CLI (for authentication)
+
+### Configuration Options
+
+The application supports two configuration approaches:
+
+#### Option 1: Environment Variables (Recommended) ✨
+
+This approach resolves SSL certificate issues and simplifies local development:
+
+1. **Copy the environment template:**
+   ```bash
+   cp .env.template .env
+   ```
+
+2. **Edit `.env` with your Azure service details:**
+   ```bash
+   # Core required settings
+   AI_FOUNDRY_ACCOUNT_ENDPOINT="https://your-ai-foundry.openai.azure.com/"
+   CHAT_DEPLOYMENT_NAME="gpt-4o"
+   EMBEDDING_DEPLOYMENT_NAME="text-embedding-3-large"
+   STORAGE_ACCOUNT_NAME="yourstorageaccount"
+   SEARCH_SERVICE_NAME="your-search-service"
+   AI_SEARCH_INDEX_NAME="ragindex"
+   INGESTION_APP_APIKEY="your-secure-api-key"
+   
+   # Azure authentication
+   AZURE_TENANT_ID="your-tenant-id"
+   AZURE_CLIENT_ID="your-client-id"
+   ```
+
+3. **Load environment variables:**
+   ```bash
+   # Windows (PowerShell)
+   Get-Content .env | ForEach-Object { $env:($_ -split '=')[0] = ($_ -split '=',2)[1] }
+   
+   # Linux/macOS
+   export $(cat .env | xargs)
+   ```
+
+#### Option 2: Azure App Configuration (Legacy)
+
+For production deployments using Azure App Configuration:
+
+1. **Set the App Configuration endpoint:**
+   ```bash
+   export APP_CONFIG_ENDPOINT="https://appcs-your-token.azconfig.io"
+   ```
+
+2. **Configure values in Azure App Configuration** with label `gpt-rag` or `gpt-rag-ingestion`
+
+> **💡 Pro Tip:** The application now prioritizes environment variables over App Configuration, so you can mix both approaches. Environment variables will always take precedence.
+
+### Running the Application
+
+```bash
+# Install dependencies
+pip install -r requirements.txt
+
+# Start the FastAPI server
+python -m uvicorn main:app --host 0.0.0.0 --port 80 --reload
+```
+
+### Using VS Code
+
+1. **Update `launch.json`** with your environment variables (see comments in the file)
+2. **Press F5** to start debugging
+
+### Using Docker
+
+```bash
+# Build and run with Docker
+docker build -t gpt-rag-ingestion .
+docker run -p 80:80 --env-file .env gpt-rag-ingestion
+```
+
 ## How data ingestion works
 
 The service performs the following steps:

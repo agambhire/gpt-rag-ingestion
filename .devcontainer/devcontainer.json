@@ -19,7 +19,26 @@
         "ms-python.debugpy"
       ],
       "containerEnv": {
-        "APP_CONFIG_ENDPOINT": "${localEnv:APP_CONFIG_ENDPOINT}"
+        // APP_CONFIG_ENDPOINT is now OPTIONAL - uncomment if you want to use App Configuration
+        // "APP_CONFIG_ENDPOINT": "${localEnv:APP_CONFIG_ENDPOINT}",
+        
+        // Core environment variables (set these in your .env file or host environment)
+        "AI_FOUNDRY_ACCOUNT_ENDPOINT": "${localEnv:AI_FOUNDRY_ACCOUNT_ENDPOINT}",
+        "CHAT_DEPLOYMENT_NAME": "${localEnv:CHAT_DEPLOYMENT_NAME}",
+        "EMBEDDING_DEPLOYMENT_NAME": "${localEnv:EMBEDDING_DEPLOYMENT_NAME}",
+        "STORAGE_ACCOUNT_NAME": "${localEnv:STORAGE_ACCOUNT_NAME}",
+        "SEARCH_SERVICE_NAME": "${localEnv:SEARCH_SERVICE_NAME}",
+        "AI_SEARCH_INDEX_NAME": "${localEnv:AI_SEARCH_INDEX_NAME}",
+        "INGESTION_APP_APIKEY": "${localEnv:INGESTION_APP_APIKEY}",
+        
+        // Azure authentication
+        "AZURE_TENANT_ID": "${localEnv:AZURE_TENANT_ID}",
+        "AZURE_CLIENT_ID": "${localEnv:AZURE_CLIENT_ID}",
+        
+        // Optional: Add other variables as needed
+        "DOCUMENTS_STORAGE_CONTAINER": "${localEnv:DOCUMENTS_STORAGE_CONTAINER}",
+        "INDEXER_MAX_CONCURRENCY": "${localEnv:INDEXER_MAX_CONCURRENCY}",
+        "CHUNKING_NUM_TOKENS": "${localEnv:CHUNKING_NUM_TOKENS}"
       },
       "postCreateCommand": "pip install debugpy"
     }

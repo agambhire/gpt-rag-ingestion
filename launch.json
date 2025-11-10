@@ -13,7 +13,23 @@
         "--reload"
       ],
       "env": {
-        "APP_CONFIG_ENDPOINT": "replace_by_your_app_config_endpoint"
+        // APP_CONFIG_ENDPOINT is now OPTIONAL - remove or comment out if using environment variables only
+        // "APP_CONFIG_ENDPOINT": "https://appcs-your-token.azconfig.io",
+        
+        // REQUIRED: Core Azure services (set these for your environment)
+        "AI_FOUNDRY_ACCOUNT_ENDPOINT": "https://your-ai-foundry.openai.azure.com/",
+        "CHAT_DEPLOYMENT_NAME": "gpt-4o", 
+        "EMBEDDING_DEPLOYMENT_NAME": "text-embedding-3-large",
+        "STORAGE_ACCOUNT_NAME": "yourstorageaccount",
+        "SEARCH_SERVICE_NAME": "your-search-service",
+        "AI_SEARCH_INDEX_NAME": "ragindex",
+        "INGESTION_APP_APIKEY": "your-secure-api-key",
+        
+        // OPTIONAL: Add other environment variables as needed
+        // See .env.template for a complete list of available variables
+        "DOCUMENTS_STORAGE_CONTAINER": "documents",
+        "INDEXER_MAX_CONCURRENCY": "8",
+        "CHUNKING_NUM_TOKENS": "2048"
       },      
       "jinja": true,
       "justMyCode": true

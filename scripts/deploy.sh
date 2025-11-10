@@ -31,22 +31,32 @@ else
     | tr -d '[:space:]' || true)"
 fi
 
+# APP_CONFIG_ENDPOINT is now optional - the application can work with environment variables only
 if [[ -z "${APP_CONFIG_ENDPOINT:-}" ]]; then
-  echo -e "${YELLOW}⚠️  Missing APP_CONFIG_ENDPOINT.${NC}"
-  echo -e "  • ${BLUE}Set it with:${NC} azd env set APP_CONFIG_ENDPOINT <your-endpoint>"
+  echo -e "${YELLOW}⚠️  APP_CONFIG_ENDPOINT not found.${NC}"
+  echo -e "  • ${BLUE}💡 The application will use environment variables only (recommended for local development)${NC}"
+  echo -e "  • ${BLUE}To use App Configuration, set:${NC} azd env set APP_CONFIG_ENDPOINT <your-endpoint>"
   echo -e "  • ${BLUE}Or export in shell:${NC} export APP_CONFIG_ENDPOINT=<your-endpoint> before running this script."
-  exit 1
+  echo
+  USE_ENV_ONLY=true
+else
+  echo -e "${GREEN}✅ APP_CONFIG_ENDPOINT: ${APP_CONFIG_ENDPOINT}${NC}"
+  echo
+  USE_ENV_ONLY=false
 fi
 
-echo -e "${GREEN}✅ APP_CONFIG_ENDPOINT: ${APP_CONFIG_ENDPOINT}${NC}"
-echo
-
-# derive App Configuration name from endpoint
-configName="${APP_CONFIG_ENDPOINT#https://}"
-configName="${configName%.azconfig.io}"
-if [[ -z "$configName" ]]; then
-  echo -e "${YELLOW}⚠️  Could not parse config name from endpoint '${APP_CONFIG_ENDPOINT}'.${NC}"
-  exit 1
+# derive App Configuration name from endpoint (if provided)
+if [[ -n "${APP_CONFIG_ENDPOINT:-}" ]]; then
+  configName="${APP_CONFIG_ENDPOINT#https://}"
+  configName="${configName%.azconfig.io}"
+  if [[ -z "$configName" ]]; then
+    echo -e "${YELLOW}⚠️  Could not parse config name from endpoint '${APP_CONFIG_ENDPOINT}'.${NC}"
+    exit 1
+  fi
+  echo -e "${GREEN}✅ App Configuration name: ${configName}${NC}"
+else
+  echo -e "${BLUE}💡 Skipping App Configuration - using environment variables only${NC}"
+  configName=""
 fi
 echo -e "${GREEN}✅ App Configuration name: ${configName}${NC}"
 echo
@@ -59,55 +69,97 @@ fi
 echo -e "${GREEN}✅ Azure CLI is logged in.${NC}"
 echo
 
-# label for your configuration keys
-label="gpt-rag"
+# Configuration fetching logic
+if [[ -n "$configName" ]]; then
+  # label for your configuration keys
+  label="gpt-rag"
+  echo -e "${GREEN}⚙️ Loading App Configuration settings (label=${label})…${NC}"
+  echo
 
-echo -e "${GREEN}⚙️ Loading App Configuration settings (label=${label})…${NC}"
-echo
+  # helper to fetch a key (with label) from App Configuration via az CLI
+  get_config_value() {
+    key="$1"
+    echo -e "${BLUE}🛠️  Retrieving '$key' (label=${label}) from App Configuration…${NC}" >&2
+    val="$(az appconfig kv show \
+      --name "$configName" \
+      --key "$key" \
+      --label "$label" \
+      --auth-mode login \
+      --query value -o tsv 2>&1)" || status=$?
+    if [[ -z "${val// /}" ]]; then
+      echo -e "${YELLOW}⚠️  Failed to retrieve key '$key' from App Config. CLI output: $val${NC}" >&2
+      return 1
+    fi
+    echo "$val"
+  }
 
-# helper to fetch a key (with label) from App Configuration via az CLI
-get_config_value() {
-  key="$1"
-  echo -e "${BLUE}🛠️  Retrieving '$key' (label=${label}) from App Configuration…${NC}" >&2
-  val="$(az appconfig kv show \
-    --name "$configName" \
-    --key "$key" \
-    --label "$label" \
-    --auth-mode login \
-    --query value -o tsv 2>&1)" || status=$?
-  if [[ -z "${val// /}" ]]; then
-    echo -e "${YELLOW}⚠️  Failed to retrieve key '$key'. CLI output: $val${NC}" >&2
+  # helper to get value from App Config or environment
+  get_config_or_env_value() {
+    key="$1"
+    # Try App Configuration first
+    if val="$(get_config_value "$key" 2>/dev/null)"; then
+      echo "$val"
+      return 0
+    fi
+    # Fallback to environment variable
+    if [[ -n "${!key:-}" ]]; then
+      echo -e "${BLUE}✅ Using environment variable for '$key'${NC}" >&2
+      echo "${!key}"
+      return 0
+    fi
+    echo -e "${YELLOW}⚠️  Key '$key' not found in App Config or environment${NC}" >&2
     return 1
-  fi
-  echo "$val"
-}
+  }
+else
+  echo -e "${GREEN}⚙️ Loading configuration from environment variables…${NC}"
+  echo
 
-# fetch required settings
+  # helper to get value from environment only
+  get_config_or_env_value() {
+    key="$1"
+    if [[ -n "${!key:-}" ]]; then
+      echo -e "${BLUE}✅ Found environment variable '$key'${NC}" >&2
+      echo "${!key}"
+      return 0
+    fi
+    echo -e "${YELLOW}⚠️  Environment variable '$key' not set${NC}" >&2
+    return 1
+  }
+fi
+
+# fetch required deployment settings
 containerRegistryName=""
 containerRegistryLoginServer=""
 resourceGroupName=""
 dataIngestApp=""
 missing_keys=()
 
-if ! containerRegistryName="$(get_config_value "CONTAINER_REGISTRY_NAME")"; then
+if ! containerRegistryName="$(get_config_or_env_value "CONTAINER_REGISTRY_NAME")"; then
   missing_keys+=("CONTAINER_REGISTRY_NAME")
 fi
-if ! containerRegistryLoginServer="$(get_config_value "CONTAINER_REGISTRY_LOGIN_SERVER")"; then
+if ! containerRegistryLoginServer="$(get_config_or_env_value "CONTAINER_REGISTRY_LOGIN_SERVER")"; then
   missing_keys+=("CONTAINER_REGISTRY_LOGIN_SERVER")
 fi
-if ! resourceGroupName="$(get_config_value "AZURE_RESOURCE_GROUP")"; then
-  missing_keys+=("AZURE_RESOURCE_GROUP")
+if ! resourceGroupName="$(get_config_or_env_value "AZURE_RESOURCE_GROUP")"; then
+  # Try alternative key name
+  if ! resourceGroupName="$(get_config_or_env_value "RESOURCE_GROUP" 2>/dev/null)"; then
+    missing_keys+=("AZURE_RESOURCE_GROUP")
+  fi
 fi
-if ! dataIngestApp="$(get_config_value "DATA_INGEST_APP_NAME")"; then
+if ! dataIngestApp="$(get_config_or_env_value "DATA_INGEST_APP_NAME")"; then
   missing_keys+=("DATA_INGEST_APP_NAME")
 fi
 
 if [[ ${#missing_keys[@]} -gt 0 ]]; then
-  echo -e "${YELLOW}⚠️  Missing or invalid App Config keys: ${missing_keys[*]}${NC}"
+  echo -e "${YELLOW}⚠️  Missing or invalid configuration values: ${missing_keys[*]}${NC}"
+  echo -e "${BLUE}💡 Please set these as environment variables or in your App Configuration:${NC}"
+  for key in "${missing_keys[@]}"; do
+    echo "    $key=your-value-here"
+  done
   exit 1
 fi
 
-echo -e "${GREEN}✅ All App Configuration values retrieved:${NC}"
+echo -e "${GREEN}✅ All configuration values retrieved:${NC}"
 echo "   containerRegistryName = $containerRegistryName"
 echo "   containerRegistryLoginServer = $containerRegistryLoginServer"
 echo "   resourceGroupName = $resourceGroupName"
